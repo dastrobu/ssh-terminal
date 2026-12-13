@@ -79,9 +79,7 @@ impl TerminalServer {
 
 impl ServerHandler for TerminalServer {
     fn get_info(&self) -> ServerConfig {
-        let mut info = ServerConfig::new(
-            ServerCapabilities::builder().enable_tools().build(),
-        );
+        let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
         info.server_info = Implementation::new("ssh-terminal", env!("CARGO_PKG_VERSION"));
         info
     }
@@ -112,10 +110,10 @@ impl ServerHandler for TerminalServer {
         }
 
         let arguments = request.arguments.clone().unwrap_or_default();
-        let params: TerminalParams =
-            serde_json::from_value(serde_json::Value::Object(arguments)).map_err(|error| {
-                McpError::invalid_params(format!("invalid arguments: {error}"), None)
-            })?;
+        let params: TerminalParams = serde_json::from_value(serde_json::Value::Object(arguments))
+            .map_err(|error| {
+            McpError::invalid_params(format!("invalid arguments: {error}"), None)
+        })?;
 
         let timeout = params
             .timeout_ms

@@ -30,6 +30,11 @@ pub struct Cli {
     #[arg(long, value_enum, default_value_t = Transport::Stdio)]
     pub transport: Transport,
 
+    /// Raise log verbosity on stderr: -v for debug, -vv for trace.
+    /// `RUST_LOG` overrides this when set.
+    #[arg(long, short, action = clap::ArgAction::Count)]
+    pub verbose: u8,
+
     /// SSH destination to run commands on, e.g. 'dev.sbx' or 'user@host'
     /// (resolved through ~/.ssh/config)
     #[arg(long, value_name = "HOST", required = true)]
@@ -183,9 +188,7 @@ fn validate_bind_host(host: &str) -> Result<String> {
         // Reject IPv4-mapped IPv6 (::ffff:127.0.0.1) and anything else that is
         // not exactly ::1, matching the strictness of a plain loopback check.
         IpAddr::V6(v6) if v6 == IpAddr::V6(Ipv6Addr::LOCALHOST) => Ok(ip.to_string()),
-        _ => anyhow::bail!(
-            "HTTP bind host {host:?} must be 'localhost' or a loopback IP address"
-        ),
+        _ => anyhow::bail!("HTTP bind host {host:?} must be 'localhost' or a loopback IP address"),
     }
 }
 
@@ -218,6 +221,7 @@ mod tests {
     fn zero_timeout_and_output_limit_fall_back_to_defaults() {
         let cli = Cli {
             transport: Transport::Stdio,
+            verbose: 0,
             ssh: "dev".to_string(),
             path: vec![],
             shell: "bash".to_string(),
@@ -243,6 +247,7 @@ mod tests {
     fn oversized_output_limit_is_capped() {
         let cli = Cli {
             transport: Transport::Stdio,
+            verbose: 0,
             ssh: "dev".to_string(),
             path: vec![],
             shell: "bash".to_string(),

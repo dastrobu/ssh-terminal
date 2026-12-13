@@ -7,9 +7,10 @@ terminal. Commands sent through this tool run on a separate machine — for
 example a local VM — while the editor keeps running on your host.
 
 It is written in Rust and talks SSH **natively** via [`russh`](https://crates.io/crates/russh)
-(no `ssh` subprocess): `~/.ssh/config` is resolved with
-[`russh-config`](https://crates.io/crates/russh-config), and one SSH connection
-is reused across commands, with each command opening its own session channel.
+(no `ssh` subprocess): `~/.ssh/config` is resolved by a built-in parser that
+expands `Include` directives and tolerates the options OpenSSH accepts, and one
+SSH connection is reused across commands, with each command opening its own
+session channel.
 
 The original motivation is to run [Zed](https://zed.dev)'s agent terminal calls
 inside a VM: disable Zed's built-in `terminal` tool in a chosen agent profile
@@ -90,12 +91,16 @@ configuration.
 | `--timeout`        | `120`        | Default command timeout in seconds.                                                                      |
 | `--output-limit`   | `16384`      | Maximum retained output bytes, including with `head_lines`/`tail_lines` (capped at 1 MiB).               |
 | `--allow-unmapped` | `false`      | Use the host path verbatim on the remote when no mapping matches (identity mapping) instead of erroring. |
+| `-v`, `--verbose`  | `info` logs  | Raise log verbosity on stderr: `-v` debug, `-vv` trace. `RUST_LOG` overrides. |
 
 One-shot mode (implies it instead of starting the server): `--command`,
 `--cd`, `--timeout-ms`, `--head-lines`, `--tail-lines`.
 
-`RUST_LOG` controls logging (stderr only; stdout carries the MCP protocol in
-stdio mode).
+Logging goes to stderr (stdout carries the MCP protocol in stdio mode). `-v`
+selects debug logs and `-vv` trace logs; `RUST_LOG` overrides both when set
+(e.g. `RUST_LOG=ssh_terminal::sshconfig=debug` for resolver detail only). The
+resolver logs each `Include` it expands and the config entry it resolves for
+the host, which is the quickest way to diagnose an unreachable destination.
 
 ### Path mappings
 
@@ -197,21 +202,28 @@ For `--transport http`, point Zed at the endpoint URL instead of a command:
 
 ## SSH support
 
-The server resolves destinations through `~/.ssh/config` via `russh-config`.
-Supported keywords: `Host` (with glob patterns and negation), `HostName`,
-`User`, `Port`, `IdentityFile`, `ProxyJump` (chains), `ProxyCommand`,
-`UserKnownHostsFile`, `StrictHostKeyChecking`. An explicit `user@host` prefix
-on `--ssh` overrides the configured user.
+The server resolves destinations through `~/.ssh/config` using a built-in
+resolver. It expands `Include` directives (recursively, with glob patterns,
+`~`, and quoted paths), honors `Host` blocks (with glob patterns and negation)
+and `Match` blocks, and applies global options (anything before the first
+`Host`). Supported keywords: `Host`, `Match`, `Include`, `HostName`, `User`,
+`Port`, `IdentityFile` (additive), `ProxyJump` (chains), `ProxyCommand`,
+`UserKnownHostsFile`, `StrictHostKeyChecking`, `AddKeysToAgent`; unknown
+keywords are ignored. An explicit `user@host` prefix on `--ssh` overrides the
+configured user.
 
 Authentication tries the configured `IdentityFile` keys first, then the SSH
 agent (`SSH_AUTH_SOCK` on Unix, the OpenSSH named pipe on Windows), until one
 succeeds. Host keys are verified against `known_hosts` (including hashed
-entries); an unknown or changed host key fails the connection with a clear
-message.
+entries and OpenSSH's `*`/`?` wildcard host patterns, such as the `*.sbx`
+entry Docker Sandboxes records); an unknown or changed host key fails the
+connection with a clear message.
 
 Not supported (differences from the OpenSSH client):
 
-- `Include` directives and `Match` blocks in `~/.ssh/config` are ignored.
+- `Match` blocks are honored only for the `all`, `final`, and `host <pattern>`
+  criteria; a block using other criteria (`user`, `originalhost`, `address`, …)
+  is skipped rather than risk misapplying its options.
 - A `ProxyJump` hop that itself declares `ProxyJump` has its jump list ignored
   (write the chain out explicitly: `--ssh` host config `ProxyJump a,b`).
 - Passphrase-protected identity keys are skipped (nothing can prompt); rely on

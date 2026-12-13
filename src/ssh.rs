@@ -13,11 +13,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use russh::keys::{
-    self,
+    self, PrivateKeyWithHashAlg, PublicKeyOrCertificate,
     agent::{AgentIdentity, client::AgentClient},
     known_hosts::check_known_hosts_path,
     ssh_key::PublicKey,
-    PrivateKeyWithHashAlg, PublicKeyOrCertificate,
 };
 use russh::{
     Channel, ChannelMsg, ChannelStream,
@@ -27,6 +26,7 @@ use tokio::sync::Mutex;
 
 use crate::output::OutputCapture;
 use crate::pathmap::{self, PathMapper, PathMappings};
+use crate::sshconfig;
 
 /// Settings for constructing a [`Runner`].
 #[derive(Debug, Clone)]
@@ -92,7 +92,10 @@ pub struct Runner {
 /// handles that must stay alive while the tunnel is in use.
 struct Session {
     // Dropped together with the session, closing the tunnels.
-    #[allow(dead_code, reason = "kept alive so jump tunnels outlive the target session")]
+    #[allow(
+        dead_code,
+        reason = "kept alive so jump tunnels outlive the target session"
+    )]
     jumps: Vec<client::Handle<ClientHandler>>,
     target: client::Handle<ClientHandler>,
 }
@@ -156,12 +159,7 @@ impl Runner {
             .unwrap_or(self.default_timeout);
 
         let (cd_token, human_dir) = self.mapper.resolve(input.cwd.as_deref())?;
-        let script = build_script(
-            &self.remote_shell,
-            cd_token.as_deref(),
-            &human_dir,
-            command,
-        );
+        let script = build_script(&self.remote_shell, cd_token.as_deref(), &human_dir, command);
 
         let head_lines = line_count(input.head_lines);
         let tail_lines = line_count(input.tail_lines);
@@ -192,11 +190,7 @@ impl Runner {
 
     /// Open a session channel, send the exec request, and drain the channel
     /// into the shared capture.
-    async fn exec(
-        &self,
-        script: String,
-        capture: Arc<Mutex<OutputCapture>>,
-    ) -> Result<u32> {
+    async fn exec(&self, script: String, capture: Arc<Mutex<OutputCapture>>) -> Result<u32> {
         let mut channel = self.open_exec_channel(&script).await?;
         let mut exit_status = None;
         while let Some(msg) = channel.wait().await {
@@ -251,49 +245,6 @@ impl Runner {
 
 fn line_count(lines: Option<i64>) -> usize {
     lines.unwrap_or(0).max(0) as usize
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn script_without_cd_runs_shell_in_remote_home() {
-        let script = build_script("bash", None, "", "uname -a");
-        assert_eq!(script, "exec bash -lc 'uname -a'");
-    }
-
-    #[test]
-    fn script_with_cd_changes_directory_first() {
-        let script = build_script(
-            "zsh",
-            Some("$HOME/code'/repo'"),
-            "$HOME/code/repo",
-            "ls -la",
-        );
-        assert_eq!(
-            script,
-            "cd $HOME/code'/repo' || { printf '%s\\n' 'ssh-terminal: cannot change to directory: $HOME/code/repo' >&2; exit 127; }; exec zsh -lc 'ls -la'"
-        );
-    }
-
-    #[test]
-    fn command_quotes_are_escaped() {
-        let script = build_script("bash", None, "", "echo 'it '\\''s' \"quoted\"");
-        // The command is wrapped in single quotes with embedded single
-        // quotes escaped as '\\''.
-        assert!(script.starts_with("exec bash -lc '"), "{script}");
-        assert!(script.contains(r"'\''"), "{script}");
-    }
-
-    #[test]
-    fn split_user_extracts_prefix() {
-        assert_eq!(split_user("user@host"), (Some("user"), "host"));
-        assert_eq!(split_user("host"), (None, "host"));
-        // A leading or trailing @ is not a user prefix.
-        assert_eq!(split_user("@host"), (None, "@host"));
-        assert_eq!(split_user("user@"), (None, "user@"));
-    }
 }
 
 /// Assemble the single command string handed to the remote login shell by
@@ -424,15 +375,14 @@ async fn dial(host_spec: &str, stream: Stream) -> Result<client::Handle<ClientHa
 /// resolved through its own ssh_config `HostName`/`User`/`Port`. A hop that
 /// itself declares `ProxyJump` has its jump list ignored (matching how
 /// `ssh -J` chains are written out explicitly).
-async fn establish_stream(
-    host_spec: &str,
-) -> Result<(Stream, Vec<client::Handle<ClientHandler>>)> {
+async fn establish_stream(host_spec: &str) -> Result<(Stream, Vec<client::Handle<ClientHandler>>)> {
     let (_, host) = split_user(host_spec);
     let config = parse_config(host)?;
     let mut jumps: Vec<client::Handle<ClientHandler>> = Vec::new();
 
     let stream = match config.host_config.proxy_jump.as_deref() {
         Some(chain) => {
+            tracing::debug!("using ProxyJump chain {chain:?} for {host_spec:?}");
             let hops: Vec<String> = chain
                 .split(',')
                 .map(str::trim)
@@ -449,15 +399,7 @@ async fn establish_stream(
                     // The first hop uses its own ProxyCommand or a plain TCP
                     // connection.
                     let hop_config = parse_config(split_user(hop).1)?;
-                    Stream::Direct(
-                        hop_config
-                            .stream()
-                            .await
-                            .map_err(clean_config_error)
-                            .with_context(|| {
-                                format!("failed to open connection to jump host {hop:?}")
-                            })?,
-                    )
+                    Stream::Direct(connect_stream(&hop_config).await?)
                 } else {
                     // Later hops are tunneled from the previous jump.
                     let previous = jumps
@@ -472,9 +414,7 @@ async fn establish_stream(
                             0,
                         )
                         .await
-                        .with_context(|| {
-                            format!("failed to open jump tunnel to {hop:?}")
-                        })?;
+                        .with_context(|| format!("failed to open jump tunnel to {hop:?}"))?;
                     Stream::Tunnel(channel.into_stream())
                 };
                 let handle = dial(hop, hop_stream).await?;
@@ -501,40 +441,154 @@ async fn establish_stream(
             }
             stream.context("failed to establish ProxyJump stream")?
         }
-        None => Stream::Direct(
-            config
-                .stream()
-                .await
-                .map_err(clean_config_error)
-                .with_context(|| format!("failed to open connection to {:?}", config.host()))?,
-        ),
+        None => {
+            tracing::debug!(
+                host = config.host(),
+                port = config.port(),
+                user = config.user(),
+                "opening direct SSH connection"
+            );
+            Stream::Direct(connect_stream(&config).await?)
+        }
     };
 
     Ok((stream, jumps))
 }
 
-/// Parse `~/.ssh/config` for `host`, falling back to defaults when the file
-/// does not exist.
+/// Parse `~/.ssh/config` for `host`, expanding `Include` directives and
+/// tolerating the syntax OpenSSH accepts (global options, `Match` blocks,
+/// unknown keywords). See [`crate::sshconfig`].
 fn parse_config(host: &str) -> Result<russh_config::Config> {
-    match russh_config::parse_home(host) {
-        Ok(config) => Ok(config),
-        Err(russh_config::Error::Io(error))
-            if error.kind() == std::io::ErrorKind::NotFound =>
-        {
-            Ok(russh_config::Config::default(host))
-        }
-        Err(error) => Err(clean_config_error(error)),
+    sshconfig::resolve(host)
+}
+
+/// Establish the transport stream to `config`'s target: through its
+/// `ProxyCommand` (with OpenSSH-compatible token expansion and shell-aware
+/// quoting) or via a direct TCP connection.
+async fn connect_stream(config: &russh_config::Config) -> Result<russh_config::Stream> {
+    if let Some(proxy_command) = config.host_config.proxy_command.as_deref() {
+        let argv = expand_proxy_command(proxy_command, config)?;
+        let (program, args) = argv
+            .split_first()
+            .context("ProxyCommand is empty after token expansion")?;
+        tracing::debug!(
+            "running ProxyCommand {program:?} with {} argument(s)",
+            args.len()
+        );
+        let child = tokio::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .with_context(|| format!("failed to spawn ProxyCommand {program:?}"))?;
+        Ok(russh_config::Stream::Child(child))
+    } else {
+        russh_config::Stream::tcp_connect((config.host(), config.port()))
+            .await
+            .map_err(|error| anyhow::anyhow!("failed to connect to {}: {error}", config.host()))
     }
 }
 
-/// Flatten a `russh-config` error into a readable message. The crate's `Io`
-/// variant currently displays as "0" (a thiserror formatting quirk), so the
-/// underlying io message is surfaced explicitly instead.
-fn clean_config_error(error: russh_config::Error) -> anyhow::Error {
-    match error {
-        russh_config::Error::Io(io) => anyhow::anyhow!("{io}"),
-        other => anyhow::anyhow!("{other}"),
+/// Expand OpenSSH tokens in a `ProxyCommand` and split it into argv the way a
+/// shell would. The host/user are validated first so a crafted destination
+/// cannot inject arguments or options (the concern behind CVE-2023-51385).
+fn expand_proxy_command(proxy_command: &str, config: &russh_config::Config) -> Result<Vec<String>> {
+    let host = config.host();
+    let original_host = config.host_name.as_str();
+    let user = config.user();
+    if ["%h", "%H", "%n"]
+        .iter()
+        .any(|token| proxy_command.contains(token))
+        && !is_safe_token_value(host)
+    {
+        bail!("hostname {host:?} contains characters not allowed in a ProxyCommand");
     }
+    if ["%h", "%H", "%n"]
+        .iter()
+        .any(|token| proxy_command.contains(token))
+        && !is_safe_token_value(original_host)
+    {
+        bail!("host name {original_host:?} contains characters not allowed in a ProxyCommand");
+    }
+    if proxy_command.contains("%u") && !is_safe_token_value(&user) {
+        bail!("user {user:?} contains characters not allowed in a ProxyCommand");
+    }
+    let expanded = proxy_command
+        .replace("%n", original_host)
+        .replace("%h", host)
+        .replace("%H", host)
+        .replace("%u", &user)
+        .replace("%p", &config.port().to_string())
+        .replace("%%", "%");
+    Ok(shell_split(&expanded))
+}
+
+/// True when `value` is safe to substitute into a `ProxyCommand`: it must not
+/// start with `-` or contain whitespace, control characters, or shell
+/// metacharacters.
+fn is_safe_token_value(value: &str) -> bool {
+    !value.starts_with('-')
+        && !value
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || "'`\"$\\;&<>|(){}".contains(c))
+}
+
+/// Split a command string into arguments the way a POSIX shell does for the
+/// common cases: whitespace separates, single quotes are literal, double
+/// quotes are literal except for backslash escapes, and a backslash outside
+/// quotes escapes the next character.
+fn shell_split(input: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut has_token = false;
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' | '\n' | '\r' => {
+                if has_token {
+                    args.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            '\'' => {
+                has_token = true;
+                for quoted in chars.by_ref() {
+                    if quoted == '\'' {
+                        break;
+                    }
+                    current.push(quoted);
+                }
+            }
+            '"' => {
+                has_token = true;
+                while let Some(quoted) = chars.next() {
+                    match quoted {
+                        '"' => break,
+                        '\\' => {
+                            if let Some(escaped) = chars.next() {
+                                current.push(escaped);
+                            }
+                        }
+                        _ => current.push(quoted),
+                    }
+                }
+            }
+            '\\' => {
+                has_token = true;
+                if let Some(escaped) = chars.next() {
+                    current.push(escaped);
+                }
+            }
+            _ => {
+                current.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        args.push(current);
+    }
+    args
 }
 
 /// Split an optional `user@` prefix off a host specification.
@@ -545,10 +599,11 @@ fn split_user(host_spec: &str) -> (Option<&str>, &str) {
     }
 }
 
-/// Authenticate with the configured identity files, then the SSH agent.
-/// Nothing prompts: passphrase-protected keys that cannot be loaded without
-/// a passphrase are skipped with a warning (the non-interactive equivalent
-/// of `ssh -o BatchMode=yes`).
+/// Authenticate with the configured identity files, then `none` authentication
+/// (for proxies/sandboxes that accept it), then the SSH agent. Nothing
+/// prompts: passphrase-protected keys that cannot be loaded without a
+/// passphrase are skipped with a warning (the non-interactive equivalent of
+/// `ssh -o BatchMode=yes`).
 async fn authenticate(
     handle: &mut client::Handle<ClientHandler>,
     user: &str,
@@ -559,6 +614,7 @@ async fn authenticate(
     if let Some(files) = config.host_config.identity_file.as_deref() {
         for file in files {
             let path = pathmap::expand_home(&file.to_string_lossy());
+            tracing::debug!("trying identity file {path}");
             let key = match keys::load_secret_key(&path, None) {
                 Ok(key) => key,
                 Err(error) => {
@@ -569,10 +625,7 @@ async fn authenticate(
             let hash_alg = rsa_hash_alg(handle, key.public_key()).await;
             attempted = true;
             match handle
-                .authenticate_publickey(
-                    user,
-                    PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg),
-                )
+                .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg))
                 .await
             {
                 Ok(client::AuthResult::Success) => return Ok(()),
@@ -585,6 +638,21 @@ async fn authenticate(
         }
     }
 
+    // Some endpoints accept `none` authentication and handle credentials on
+    // the server side — notably the `sbx` proxy behind Docker Sandboxes, whose
+    // generated config disables keys and the agent (`IdentityFile /dev/null`,
+    // `IdentityAgent none`). Such endpoints can also drop the connection when
+    // presented with publickey credentials they did not expect, so `none` is
+    // tried before the agent; on hosts that require keys it simply fails and
+    // we fall through.
+    tracing::debug!("no identity file authenticated; trying 'none' authentication");
+    match handle.authenticate_none(user).await {
+        Ok(client::AuthResult::Success) => return Ok(()),
+        Ok(_) => tracing::debug!("'none' authentication was rejected by the server"),
+        Err(error) => tracing::warn!("'none' authentication failed: {error}"),
+    }
+
+    tracing::debug!("no identity file authenticated; trying the SSH agent");
     if let Some(mut agent) = connect_agent().await {
         match agent.request_identities().await {
             Err(error) => {
@@ -606,8 +674,7 @@ async fn authenticate(
                                 .await
                         }
                         AgentIdentity::Certificate { certificate, .. } => {
-                            let public_key =
-                                PublicKey::new(certificate.public_key().clone(), "");
+                            let public_key = PublicKey::new(certificate.public_key().clone(), "");
                             let hash_alg = rsa_hash_alg(handle, &public_key).await;
                             handle
                                 .authenticate_certificate_with(
@@ -635,7 +702,7 @@ async fn authenticate(
     if attempted {
         bail!(
             "SSH authentication failed for user {user:?} on {:?} \
-             (tried configured identity files and the SSH agent)",
+             (tried configured identity files, 'none' authentication, and the SSH agent)",
             config.host()
         );
     }
@@ -723,9 +790,9 @@ impl Handler for ClientHandler {
 
         let public_key = match server_public_key {
             PublicKeyOrCertificate::PublicKey { key, .. } => std::borrow::Cow::Borrowed(key),
-            PublicKeyOrCertificate::Certificate(certificate) => std::borrow::Cow::Owned(
-                PublicKey::new(certificate.public_key().clone(), ""),
-            ),
+            PublicKeyOrCertificate::Certificate(certificate) => {
+                std::borrow::Cow::Owned(PublicKey::new(certificate.public_key().clone(), ""))
+            }
         };
 
         let known_hosts = match &self.known_hosts_file {
@@ -747,11 +814,135 @@ impl Handler for ClientHandler {
             }
         }
 
+        // `russh` matches host fields exactly (or via hashed entries), but
+        // OpenSSH also accepts `*`/`?` wildcard patterns — which tooling such
+        // as Docker Sandboxes relies on (`*.sbx` covers every sandbox with one
+        // entry). Check those before giving up.
+        if crate::known_hosts::has_wildcard_match(
+            &self.hosts,
+            self.port,
+            &public_key,
+            &known_hosts,
+        )? {
+            return Ok(true);
+        }
+
         bail!(
             "host key for {:?} is not listed in {} — connect once with ssh \
              to trust it, or manage known_hosts out of band",
             self.hosts[0],
             known_hosts.display()
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_without_cd_runs_shell_in_remote_home() {
+        let script = build_script("bash", None, "", "uname -a");
+        assert_eq!(script, "exec bash -lc 'uname -a'");
+    }
+
+    #[test]
+    fn script_with_cd_changes_directory_first() {
+        let script = build_script(
+            "zsh",
+            Some("$HOME/code'/repo'"),
+            "$HOME/code/repo",
+            "ls -la",
+        );
+        assert_eq!(
+            script,
+            "cd $HOME/code'/repo' || { printf '%s\\n' 'ssh-terminal: cannot change to directory: $HOME/code/repo' >&2; exit 127; }; exec zsh -lc 'ls -la'"
+        );
+    }
+
+    #[test]
+    fn command_quotes_are_escaped() {
+        let script = build_script("bash", None, "", "echo 'it '\''s' \"quoted\"");
+        // The command is wrapped in single quotes with embedded single
+        // quotes escaped as '\\''.
+        assert!(script.starts_with("exec bash -lc '"), "{script}");
+        assert!(script.contains(r"'\''"), "{script}");
+    }
+
+    #[test]
+    fn split_user_extracts_prefix() {
+        assert_eq!(split_user("user@host"), (Some("user"), "host"));
+        assert_eq!(split_user("host"), (None, "host"));
+        // A leading or trailing @ is not a user prefix.
+        assert_eq!(split_user("@host"), (None, "@host"));
+        assert_eq!(split_user("user@"), (None, "user@"));
+    }
+
+    #[test]
+    fn shell_split_handles_quoting() {
+        assert_eq!(shell_split("a b c"), vec!["a", "b", "c"]);
+        // Single quotes are literal.
+        assert_eq!(
+            shell_split("sbx ssh proxy 'dev.sbx'"),
+            vec!["sbx", "ssh", "proxy", "dev.sbx"]
+        );
+        // Double quotes are literal except for backslash escapes.
+        assert_eq!(
+            shell_split(r#""/opt/bin/prog" arg"#),
+            vec!["/opt/bin/prog", "arg"]
+        );
+        // Backslash outside quotes escapes the next character.
+        assert_eq!(shell_split(r"a\ b c"), vec!["a b", "c"]);
+        // Empty input yields no arguments.
+        assert!(shell_split("   ").is_empty());
+    }
+
+    fn proxy_config() -> russh_config::Config {
+        russh_config::Config {
+            host_name: "dev.sbx".to_string(),
+            user: None,
+            port: None,
+            host_config: russh_config::HostConfig {
+                hostname: Some("10.0.0.5".to_string()),
+                user: Some("alice".to_string()),
+                port: Some(2222),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn expand_proxy_command_expands_tokens_and_splits() {
+        let config = proxy_config();
+        // %n is the host as typed; %h/%H the resolved hostname; %u the user;
+        // %p the port. Quotes are stripped by the shell-aware split.
+        let argv = expand_proxy_command("\"sbx\" ssh proxy '%n'", &config).unwrap();
+        assert_eq!(argv, vec!["sbx", "ssh", "proxy", "dev.sbx"]);
+        let argv = expand_proxy_command("nc %h %p", &config).unwrap();
+        assert_eq!(argv, vec!["nc", "10.0.0.5", "2222"]);
+        let argv = expand_proxy_command("run as %u at %H", &config).unwrap();
+        assert_eq!(argv, vec!["run", "as", "alice", "at", "10.0.0.5"]);
+    }
+
+    #[test]
+    fn expand_proxy_command_rejects_unsafe_values() {
+        // A hostname with shell metacharacters must not be substituted in.
+        let mut config = proxy_config();
+        config.host_config.hostname = Some("evil; rm -rf /".to_string());
+        let error = expand_proxy_command("nc %h", &config).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("not allowed in a ProxyCommand"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn is_safe_token_value_rejects_dangerous_input() {
+        assert!(is_safe_token_value("dev.sbx"));
+        assert!(is_safe_token_value("alice"));
+        assert!(!is_safe_token_value("-flag"));
+        assert!(!is_safe_token_value("has space"));
+        assert!(!is_safe_token_value("has;semicolon"));
+        assert!(!is_safe_token_value("has'quote"));
     }
 }

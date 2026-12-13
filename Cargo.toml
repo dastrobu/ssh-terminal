@@ -9,6 +9,8 @@ license = "MIT"
 anyhow = "1"
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
+# Used by the ssh_config resolver to expand `Include` glob patterns.
+glob = "0.3"
 rmcp = { version = "3", features = [
     "server",
     "transport-io",
@@ -31,3 +33,8 @@ tokio = { version = "1", features = [
 ] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+# Used by the integration tests to generate ephemeral SSH keys for the
+# in-process test server and client identities.
+rand = { version = "0.10", features = ["thread_rng"] }

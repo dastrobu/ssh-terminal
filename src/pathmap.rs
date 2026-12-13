@@ -223,7 +223,10 @@ impl PathMapper {
                     if base.is_empty() {
                         expanded
                     } else {
-                        Path::new(&base).join(&expanded).to_string_lossy().into_owned()
+                        Path::new(&base)
+                            .join(&expanded)
+                            .to_string_lossy()
+                            .into_owned()
                     }
                 }
             }

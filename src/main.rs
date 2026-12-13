@@ -5,21 +5,16 @@
 //! single command is executed and the rendered result printed (useful for
 //! verifying configuration without an MCP client).
 
-mod cli;
-mod output;
-mod pathmap;
-mod render;
-mod server;
-mod ssh;
-
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use rmcp::ServiceExt;
 
-use cli::{Cli, Settings, Transport};
-use ssh::{Runner, RunnerConfig, RunInput};
+use ssh_terminal::cli::{Cli, Settings, Transport};
+use ssh_terminal::render;
+use ssh_terminal::server;
+use ssh_terminal::ssh::{RunInput, Runner, RunnerConfig};
 
 #[tokio::main]
 async fn main() {
@@ -31,7 +26,7 @@ async fn main() {
 
 async fn run() -> Result<()> {
     let cli = Cli::parse();
-    init_logging();
+    init_logging(cli.verbose);
 
     let settings = cli.to_settings()?;
 
@@ -47,11 +42,19 @@ async fn run() -> Result<()> {
 }
 
 /// Log to stderr; stdout carries MCP protocol messages in stdio mode.
-fn init_logging() {
+///
+/// `RUST_LOG` takes precedence when set; otherwise `-v` selects debug and
+/// `-vv` (or more) selects trace, with `info` as the default.
+fn init_logging(verbosity: u8) {
+    let default_level = match verbosity {
+        0 => "info",
+        1 => "debug",
+        _ => "trace",
+    };
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_level)),
         )
         .with_writer(std::io::stderr)
         .with_ansi(false)

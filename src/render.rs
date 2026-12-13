@@ -145,7 +145,12 @@ mod tests {
         outcome.timed_out = true;
         outcome.timeout = Duration::from_secs(90);
         let rendered = render_result(&outcome);
-        assert!(rendered.contains("[timed out after 1m30s on dev in /home/agent/proj; the command was aborted]"), "{rendered}");
+        assert!(
+            rendered.contains(
+                "[timed out after 1m30s on dev in /home/agent/proj; the command was aborted]"
+            ),
+            "{rendered}"
+        );
     }
 
     #[test]
@@ -182,7 +187,10 @@ mod tests {
         let mut outcome = outcome(0);
         outcome.working_directory = String::new();
         let rendered = render_result(&outcome);
-        assert!(rendered.contains("in the remote home directory]"), "{rendered}");
+        assert!(
+            rendered.contains("in the remote home directory]"),
+            "{rendered}"
+        );
     }
 
     #[test]
