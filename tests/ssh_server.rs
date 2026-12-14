@@ -38,6 +38,9 @@ const GOOD_HOST: &str = "testhost";
 const WRONG_KEY_HOST: &str = "badkey";
 /// Host alias whose known_hosts file has no entry at all.
 const NO_KEY_HOST: &str = "nokey";
+/// Host alias reached through a `ProxyCommand` (socat) that keeps running
+/// after its stdin closes and records its PID in `proxy.pid`.
+const PROXY_HOST: &str = "viaproxy";
 
 /// One isolated test environment: a temporary `$HOME` and a server bound to
 /// its own port.
@@ -52,6 +55,16 @@ struct TestEnv {
 
 impl TestEnv {
     fn runner(&self, host: &str, mappings: &[String], default_cwd: &str) -> Runner {
+        self.runner_with_idle(host, mappings, default_cwd, None)
+    }
+
+    fn runner_with_idle(
+        &self,
+        host: &str,
+        mappings: &[String],
+        default_cwd: &str,
+        idle_reconnect: Option<Duration>,
+    ) -> Runner {
         Runner::new(RunnerConfig {
             ssh_host: host.to_string(),
             remote_shell: "sh".to_string(),
@@ -63,6 +76,7 @@ impl TestEnv {
             // (like the temp home) simply exist; the unmapped-cwd error is
             // covered by a dedicated test that disables this.
             allow_unmapped_cwd: true,
+            idle_reconnect,
         })
         .expect("runner config is valid")
     }
@@ -160,10 +174,12 @@ async fn build_env(label: &str) -> TestEnv {
     std::fs::write(
         home.join(".ssh").join("config"),
         format!(
-            "{}{}{}",
+            "{}{}{}{}\n    ProxyCommand sh -c 'echo $$ > {}; socat - TCP:127.0.0.1:%p; sleep 30'\n",
             host_block(GOOD_HOST, "~/.ssh/known_hosts"),
             host_block(WRONG_KEY_HOST, "~/.ssh/bad_known_hosts"),
             host_block(NO_KEY_HOST, "~/.ssh/empty_known_hosts"),
+            host_block(PROXY_HOST, "~/.ssh/known_hosts").trim_end(),
+            home.join("proxy.pid").to_string_lossy(),
         ),
     )
     .expect("write ssh config");
@@ -396,6 +412,7 @@ fn unmapped_cwd_is_an_error() {
             default_timeout: Duration::from_secs(30),
             output_limit: 16384,
             allow_unmapped_cwd: false,
+            idle_reconnect: None,
         })
         .expect("runner config is valid");
         let mut call = input("pwd");
@@ -422,6 +439,112 @@ fn reuses_one_connection_across_commands() {
             1,
             "three commands must share a single SSH connection"
         );
+    });
+}
+
+#[test]
+fn idle_connection_is_replaced() {
+    let (_guard, env) = setup("idle");
+    runtime().block_on(async {
+        let limit = Duration::from_millis(300);
+        let runner = env.runner_with_idle(GOOD_HOST, &[], &env.home_str(), Some(limit));
+
+        runner.run(input("true")).await.expect("run");
+        runner.run(input("true")).await.expect("run");
+        assert_eq!(
+            env.accepted.load(Ordering::SeqCst),
+            1,
+            "commands within the idle limit share the connection"
+        );
+
+        tokio::time::sleep(limit * 2).await;
+        let outcome = runner.run(input("echo fresh")).await.expect("run");
+        assert!(outcome.output.contains("fresh"), "{outcome:#?}");
+        assert_eq!(
+            env.accepted.load(Ordering::SeqCst),
+            2,
+            "a command after the idle limit must use a new connection"
+        );
+    });
+}
+
+#[test]
+fn busy_connection_is_not_replaced() {
+    let (_guard, env) = setup("busy");
+    runtime().block_on(async {
+        let limit = Duration::from_millis(200);
+        let runner = env.runner_with_idle(GOOD_HOST, &[], &env.home_str(), Some(limit));
+
+        // A command running longer than the idle limit keeps the connection
+        // busy: a concurrent command started after the limit must reuse it,
+        // and the long command must not be cut off.
+        let long = runner.run(input("sleep 1 && echo long-done"));
+        let concurrent = async {
+            tokio::time::sleep(limit * 3).await;
+            runner.run(input("echo concurrent")).await
+        };
+        let (long, concurrent) = tokio::join!(long, concurrent);
+        let long = long.expect("long command");
+        let concurrent = concurrent.expect("concurrent command");
+        assert!(long.output.contains("long-done"), "{long:#?}");
+        assert!(concurrent.output.contains("concurrent"), "{concurrent:#?}");
+
+        // Finishing a command counts as use, so the next one right after it
+        // reuses the connection too.
+        runner.run(input("true")).await.expect("run");
+        assert_eq!(
+            env.accepted.load(Ordering::SeqCst),
+            1,
+            "a busy or just-used connection must not be replaced"
+        );
+    });
+}
+
+/// True when `pid` has exited (gone or a zombie awaiting reaping).
+fn process_exited(pid: &str) -> bool {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .expect("run ps");
+    let stat = String::from_utf8_lossy(&output.stdout);
+    stat.trim().is_empty() || stat.trim_start().starts_with('Z')
+}
+
+#[test]
+fn proxy_command_is_killed_when_connection_is_dropped() {
+    if std::process::Command::new("socat")
+        .arg("-V")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipping: socat is not installed");
+        return;
+    }
+    let (_guard, env) = setup("proxykill");
+    runtime().block_on(async {
+        let limit = Duration::from_millis(200);
+        let runner = env.runner_with_idle(PROXY_HOST, &[], &env.home_str(), Some(limit));
+
+        let outcome = runner.run(input("echo via-proxy")).await.expect("run");
+        assert!(outcome.output.contains("via-proxy"), "{outcome:#?}");
+        let pid = std::fs::read_to_string(env.home.join("proxy.pid")).expect("proxy pid");
+        let pid = pid.trim().to_string();
+        assert!(!process_exited(&pid), "proxy {pid} runs while connected");
+
+        // The idle reconnect drops the first connection; its proxy ignores
+        // the closed stdin (it sleeps), so only kill-on-drop ends it.
+        tokio::time::sleep(limit * 2).await;
+        runner.run(input("true")).await.expect("run");
+        assert_eq!(env.accepted.load(Ordering::SeqCst), 2);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !process_exited(&pid) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "ProxyCommand {pid} still runs after its connection was dropped"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     });
 }
 

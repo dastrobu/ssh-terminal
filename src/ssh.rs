@@ -3,12 +3,14 @@
 //!
 //! A single SSH connection is reused across commands: each command opens a
 //! new session channel on the existing connection, reconnecting lazily when
-//! the connection has gone away. Connection-establishment failures are
+//! the connection has gone away or has been idle for longer than the
+//! configured idle limit. Connection-establishment failures are
 //! retried once; failures after the exec request was sent are not, so a
 //! command is never executed twice.
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -23,6 +25,7 @@ use russh::{
     client::{self, Handler},
 };
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 use crate::output::OutputCapture;
 use crate::pathmap::{self, PathMapper, PathMappings};
@@ -45,6 +48,11 @@ pub struct RunnerConfig {
     pub output_limit: usize,
     /// Use the host path verbatim when no mapping matches.
     pub allow_unmapped_cwd: bool,
+    /// Replace the reused connection when it has been idle (no command
+    /// running) for longer than this. `None` keeps it for as long as it is
+    /// alive. Guards against endpoints that silently swap the host behind an
+    /// open connection (recreated sandbox or VM, load-balancer failover).
+    pub idle_reconnect: Option<Duration>,
 }
 
 /// Describes a single command invocation.
@@ -85,6 +93,7 @@ pub struct Runner {
     mapper: PathMapper,
     default_timeout: Duration,
     output_limit: usize,
+    idle_reconnect: Option<Duration>,
     session: Mutex<Option<Session>>,
 }
 
@@ -98,6 +107,55 @@ struct Session {
     )]
     jumps: Vec<client::Handle<ClientHandler>>,
     target: client::Handle<ClientHandler>,
+    activity: Arc<Activity>,
+}
+
+/// Tracks when a session was last used and how many commands are running on
+/// it, so an idle connection can be told apart from a busy one.
+struct Activity {
+    in_flight: AtomicUsize,
+    last_used: std::sync::Mutex<Instant>,
+}
+
+impl Activity {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            in_flight: AtomicUsize::new(0),
+            last_used: std::sync::Mutex::new(Instant::now()),
+        })
+    }
+
+    fn touch(&self) {
+        *self.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    /// Idle means no command is running and none finished within `limit`.
+    fn idle_longer_than(&self, limit: Duration) -> bool {
+        self.in_flight.load(Ordering::SeqCst) == 0
+            && self
+                .last_used
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .elapsed()
+                > limit
+    }
+
+    /// Mark a command as running until the guard is dropped, including when
+    /// the command future is cancelled by a timeout.
+    fn begin(self: &Arc<Self>) -> InFlight {
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        self.touch();
+        InFlight(Arc::clone(self))
+    }
+}
+
+struct InFlight(Arc<Activity>);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.touch();
+        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Runner {
@@ -122,6 +180,7 @@ impl Runner {
             ),
             default_timeout: config.default_timeout,
             output_limit: config.output_limit,
+            idle_reconnect: config.idle_reconnect,
             session: Mutex::new(None),
         })
     }
@@ -191,7 +250,7 @@ impl Runner {
     /// Open a session channel, send the exec request, and drain the channel
     /// into the shared capture.
     async fn exec(&self, script: String, capture: Arc<Mutex<OutputCapture>>) -> Result<u32> {
-        let mut channel = self.open_exec_channel(&script).await?;
+        let (mut channel, _in_flight) = self.open_exec_channel(&script).await?;
         let mut exit_status = None;
         while let Some(msg) = channel.wait().await {
             match msg {
@@ -209,11 +268,22 @@ impl Runner {
     }
 
     /// Open a channel and send the exec request, reconnecting once when the
-    /// failure happens before the command could have started.
-    async fn open_exec_channel(&self, script: &str) -> Result<Channel<client::Msg>> {
+    /// failure happens before the command could have started. The returned
+    /// guard marks the session busy until the command finishes.
+    async fn open_exec_channel(&self, script: &str) -> Result<(Channel<client::Msg>, InFlight)> {
         let mut last_error = None;
         for _ in 0..2 {
             let mut session = self.session.lock().await;
+            if let (Some(existing), Some(limit)) = (session.as_ref(), self.idle_reconnect)
+                && existing.activity.idle_longer_than(limit)
+            {
+                tracing::debug!(
+                    host = %self.host,
+                    idle_limit = ?limit,
+                    "reconnecting: cached SSH connection exceeded the idle limit"
+                );
+                *session = None;
+            }
             if session
                 .as_ref()
                 .is_none_or(|session| session.target.is_closed())
@@ -223,7 +293,7 @@ impl Runner {
             let established = session.as_ref().expect("session was just established");
             match established.target.channel_open_session().await {
                 Ok(channel) => match channel.exec(true, script.to_string()).await {
-                    Ok(()) => return Ok(channel),
+                    Ok(()) => return Ok((channel, established.activity.begin())),
                     // The exec request never reached the server: the command
                     // did not run, so reconnecting and retrying is safe.
                     Err(error) => {
@@ -330,7 +400,11 @@ impl tokio::io::AsyncWrite for Stream {
 async fn connect_target(host_spec: &str) -> Result<Session> {
     let (stream, jumps) = establish_stream(host_spec).await?;
     let target = dial(host_spec, stream).await?;
-    Ok(Session { jumps, target })
+    Ok(Session {
+        jumps,
+        target,
+        activity: Activity::new(),
+    })
 }
 
 /// Connect to `host_spec` and authenticate, returning the session handle.
@@ -479,6 +553,9 @@ async fn connect_stream(config: &russh_config::Config) -> Result<russh_config::S
             .args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
+            // Dropping the connection (e.g. an idle reconnect) must not
+            // leave the proxy running if it ignores the closed stdin.
+            .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("failed to spawn ProxyCommand {program:?}"))?;
         Ok(russh_config::Stream::Child(child))
