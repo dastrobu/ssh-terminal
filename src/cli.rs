@@ -72,6 +72,12 @@ pub struct Cli {
     #[arg(long, default_value_t = 120)]
     pub timeout: u64,
 
+    /// Reconnect instead of reusing the SSH connection when no command ran
+    /// for this many seconds (0 keeps it while it is alive). Picks up a host
+    /// that was replaced behind the open connection, e.g. a recreated VM.
+    #[arg(long, value_name = "SECONDS", default_value_t = 60)]
+    pub idle_reconnect: u64,
+
     /// Maximum bytes of combined output retained for any call
     /// (hard cap 1 MiB)
     #[arg(long, default_value_t = 16384)]
@@ -122,6 +128,8 @@ pub struct Settings {
     pub default_timeout: Duration,
     pub output_limit: usize,
     pub allow_unmapped_cwd: bool,
+    /// `None` reuses the connection for as long as it is alive.
+    pub idle_reconnect: Option<Duration>,
 }
 
 const DEFAULT_TIMEOUT_SECONDS: u64 = 120;
@@ -170,6 +178,8 @@ impl Cli {
             default_timeout: timeout,
             output_limit,
             allow_unmapped_cwd: self.allow_unmapped,
+            idle_reconnect: (self.idle_reconnect > 0)
+                .then(|| Duration::from_secs(self.idle_reconnect)),
         })
     }
 }
@@ -232,6 +242,7 @@ mod tests {
             timeout: 0,
             output_limit: 0,
             allow_unmapped: false,
+            idle_reconnect: 60,
             command: None,
             cd: None,
             timeout_ms: None,
@@ -241,6 +252,7 @@ mod tests {
         let settings = cli.to_settings().unwrap();
         assert_eq!(settings.default_timeout, Duration::from_secs(120));
         assert_eq!(settings.output_limit, 16 * 1024);
+        assert_eq!(settings.idle_reconnect, Some(Duration::from_secs(60)));
     }
 
     #[test]
@@ -258,6 +270,7 @@ mod tests {
             timeout: 120,
             output_limit: 10 * 1024 * 1024,
             allow_unmapped: false,
+            idle_reconnect: 0,
             command: None,
             cd: None,
             timeout_ms: None,
@@ -266,5 +279,7 @@ mod tests {
         };
         let settings = cli.to_settings().unwrap();
         assert_eq!(settings.output_limit, 1024 * 1024);
+        // 0 disables idle reconnects.
+        assert_eq!(settings.idle_reconnect, None);
     }
 }

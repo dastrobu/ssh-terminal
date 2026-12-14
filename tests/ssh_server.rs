@@ -52,6 +52,16 @@ struct TestEnv {
 
 impl TestEnv {
     fn runner(&self, host: &str, mappings: &[String], default_cwd: &str) -> Runner {
+        self.runner_with_idle(host, mappings, default_cwd, None)
+    }
+
+    fn runner_with_idle(
+        &self,
+        host: &str,
+        mappings: &[String],
+        default_cwd: &str,
+        idle_reconnect: Option<Duration>,
+    ) -> Runner {
         Runner::new(RunnerConfig {
             ssh_host: host.to_string(),
             remote_shell: "sh".to_string(),
@@ -63,6 +73,7 @@ impl TestEnv {
             // (like the temp home) simply exist; the unmapped-cwd error is
             // covered by a dedicated test that disables this.
             allow_unmapped_cwd: true,
+            idle_reconnect,
         })
         .expect("runner config is valid")
     }
@@ -396,6 +407,7 @@ fn unmapped_cwd_is_an_error() {
             default_timeout: Duration::from_secs(30),
             output_limit: 16384,
             allow_unmapped_cwd: false,
+            idle_reconnect: None,
         })
         .expect("runner config is valid");
         let mut call = input("pwd");
@@ -421,6 +433,64 @@ fn reuses_one_connection_across_commands() {
             env.accepted.load(Ordering::SeqCst),
             1,
             "three commands must share a single SSH connection"
+        );
+    });
+}
+
+#[test]
+fn idle_connection_is_replaced() {
+    let (_guard, env) = setup("idle");
+    runtime().block_on(async {
+        let limit = Duration::from_millis(300);
+        let runner = env.runner_with_idle(GOOD_HOST, &[], &env.home_str(), Some(limit));
+
+        runner.run(input("true")).await.expect("run");
+        runner.run(input("true")).await.expect("run");
+        assert_eq!(
+            env.accepted.load(Ordering::SeqCst),
+            1,
+            "commands within the idle limit share the connection"
+        );
+
+        tokio::time::sleep(limit * 2).await;
+        let outcome = runner.run(input("echo fresh")).await.expect("run");
+        assert!(outcome.output.contains("fresh"), "{outcome:#?}");
+        assert_eq!(
+            env.accepted.load(Ordering::SeqCst),
+            2,
+            "a command after the idle limit must use a new connection"
+        );
+    });
+}
+
+#[test]
+fn busy_connection_is_not_replaced() {
+    let (_guard, env) = setup("busy");
+    runtime().block_on(async {
+        let limit = Duration::from_millis(200);
+        let runner = env.runner_with_idle(GOOD_HOST, &[], &env.home_str(), Some(limit));
+
+        // A command running longer than the idle limit keeps the connection
+        // busy: a concurrent command started after the limit must reuse it,
+        // and the long command must not be cut off.
+        let long = runner.run(input("sleep 1 && echo long-done"));
+        let concurrent = async {
+            tokio::time::sleep(limit * 3).await;
+            runner.run(input("echo concurrent")).await
+        };
+        let (long, concurrent) = tokio::join!(long, concurrent);
+        let long = long.expect("long command");
+        let concurrent = concurrent.expect("concurrent command");
+        assert!(long.output.contains("long-done"), "{long:#?}");
+        assert!(concurrent.output.contains("concurrent"), "{concurrent:#?}");
+
+        // Finishing a command counts as use, so the next one right after it
+        // reuses the connection too.
+        runner.run(input("true")).await.expect("run");
+        assert_eq!(
+            env.accepted.load(Ordering::SeqCst),
+            1,
+            "a busy or just-used connection must not be replaced"
         );
     });
 }

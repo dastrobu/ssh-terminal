@@ -89,6 +89,7 @@ configuration.
 | `--host-info`      | –            | Free-form remote host description (OS, package manager, …) appended to the tool description.             |
 | `--default-cwd`    | process cwd  | Host directory used when a call omits `cd`.                                                              |
 | `--timeout`        | `120`        | Default command timeout in seconds.                                                                      |
+| `--idle-reconnect` | `60`         | Reconnect instead of reusing the SSH connection when no command ran for this many seconds (`0` disables). |
 | `--output-limit`   | `16384`      | Maximum retained output bytes, including with `head_lines`/`tail_lines` (capped at 1 MiB).               |
 | `--allow-unmapped` | `false`      | Use the host path verbatim on the remote when no mapping matches (identity mapping) instead of erroring. |
 | `-v`, `--verbose`  | `info` logs  | Raise log verbosity on stderr: `-v` debug, `-vv` trace. `RUST_LOG` overrides. |
@@ -268,6 +269,13 @@ Not supported (differences from the OpenSSH client):
 - One SSH connection is reused across commands and reconnected lazily when it
   dies. Commands are never executed twice: a reconnect-and-retry only happens
   when the failure occurred before the exec request could have been delivered.
+- Some endpoints replace the host behind a connection that stays open, e.g. a
+  sandbox proxy after the sandbox was recreated, a restored VM, or a load
+  balancer failing over; commands on the old connection then fail although it
+  looks healthy. To pick up the new host, the connection is replaced once no
+  command has run on it for `--idle-reconnect` seconds (a connection with a
+  running command is never replaced). A command issued within that window of
+  such a swap still uses the old connection.
 
 ## License
 
