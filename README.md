@@ -52,6 +52,30 @@ made locally by Zed are immediately visible to commands run on the VM.
 
 ## Install
 
+### Homebrew (macOS & Linux)
+
+```bash
+brew tap dastrobu/tap
+brew install ssh-terminal
+```
+
+### Installer Script (macOS & Linux)
+
+```bash
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/dastrobu/ssh-terminal/releases/latest/download/ssh-terminal-installer.sh | sh
+```
+
+On Windows (PowerShell):
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/dastrobu/ssh-terminal/releases/latest/download/ssh-terminal-installer.ps1 | iex"
+```
+
+Pre-built binaries for macOS, Linux, and Windows are also attached to each
+[GitHub Release](https://github.com/dastrobu/ssh-terminal/releases).
+
+### Build from Source
+
 Build from source (Rust 1.85+):
 
 ```bash
