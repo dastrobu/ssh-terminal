@@ -232,7 +232,8 @@ resolver. It expands `Include` directives (recursively, with glob patterns,
 `~`, and quoted paths), honors `Host` blocks (with glob patterns and negation)
 and `Match` blocks, and applies global options (anything before the first
 `Host`). Supported keywords: `Host`, `Match`, `Include`, `HostName`, `User`,
-`Port`, `IdentityFile` (additive), `ProxyJump` (chains), `ProxyCommand`,
+`Port`, `IdentityFile` (additive), `ProxyJump` (chains), `ProxyCommand`
+(`none` disables a proxy configured by a later block, as in OpenSSH),
 `UserKnownHostsFile`, `StrictHostKeyChecking`, `AddKeysToAgent`; unknown
 keywords are ignored. An explicit `user@host` prefix on `--ssh` overrides the
 configured user.
@@ -289,6 +290,9 @@ Not supported (differences from the OpenSSH client):
   sees it); the one-shot CLI exits nonzero. Timeouts are tool errors. Exit code
   255 can mean either SSH failed or the remote command exited 255, so the
   result reports that ambiguity instead of assuming a connection failure.
+- A remote command killed by a signal (OOM killer, segfault, `kill -9`) is a
+  normal result too: the output so far is kept, the footer names the signal,
+  and the exit code is 128 + the signal number, as in a shell.
 - The remote host / VM must already be running; the server does not start it.
 - One SSH connection is reused across commands and reconnected lazily when it
   dies. Commands are never executed twice: a reconnect-and-retry only happens

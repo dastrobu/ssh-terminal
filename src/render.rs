@@ -38,6 +38,13 @@ pub fn render_result(outcome: &RunOutcome) -> String {
                 outcome.host,
             ));
         }
+        code if outcome.signal.is_some() => {
+            rendered.push_str(&format!(
+                "[terminated by signal SIG{} (exit code {code}) on {} in {directory}]",
+                outcome.signal.as_deref().unwrap_or_default(),
+                outcome.host,
+            ));
+        }
         255 => {
             rendered.push_str(&format!(
                 "[exit code 255 on {} in {directory}; SSH may have failed, or the \
@@ -120,6 +127,7 @@ mod tests {
             host: "dev".to_string(),
             working_directory: "/home/agent/proj".to_string(),
             exit_code,
+            signal: None,
             output: String::new(),
             output_omitted: false,
             timed_out: false,
@@ -158,6 +166,19 @@ mod tests {
         let rendered = render_result(&outcome(255));
         assert!(
             rendered.contains("SSH may have failed, or the remote command may have exited 255"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn footer_for_signal_names_it() {
+        let mut outcome = outcome(137);
+        outcome.signal = Some("KILL".to_string());
+        let rendered = render_result(&outcome);
+        assert!(
+            rendered.ends_with(
+                "[terminated by signal SIGKILL (exit code 137) on dev in /home/agent/proj]"
+            ),
             "{rendered}"
         );
     }
