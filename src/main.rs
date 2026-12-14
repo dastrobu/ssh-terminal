@@ -103,6 +103,10 @@ async fn run_oneshot(settings: &Settings, cli: &Cli, command: String) -> Result<
             "SSH failed or remote command on {} exited with code 255",
             outcome.host
         ),
+        code if outcome.signal.is_some() => anyhow::bail!(
+            "remote command was terminated by signal SIG{} (exit code {code})",
+            outcome.signal.as_deref().unwrap_or_default()
+        ),
         code if code != 0 => anyhow::bail!("remote command exited with code {code}"),
         _ => Ok(()),
     }

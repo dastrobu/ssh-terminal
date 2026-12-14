@@ -78,6 +78,9 @@ pub struct RunOutcome {
     /// the remote home directory).
     pub working_directory: String,
     pub exit_code: i32,
+    /// Signal that terminated the remote command (e.g. `KILL`), if any; the
+    /// exit code is then 128 + the signal number, like a POSIX shell's `$?`.
+    pub signal: Option<String>,
     pub output: String,
     /// Whether some output was dropped by line selection or the byte limit.
     pub output_omitted: bool,
@@ -228,11 +231,14 @@ impl Runner {
             tail_lines,
         )));
 
-        let (exit_code, timed_out) =
+        let (exit_code, signal, timed_out) =
             match tokio::time::timeout(timeout, self.exec(script, capture.clone())).await {
-                Ok(Ok(code)) => (i32::try_from(code).unwrap_or(i32::MAX), false),
+                Ok(Ok(Exit::Status(code))) => {
+                    (i32::try_from(code).unwrap_or(i32::MAX), None, false)
+                }
+                Ok(Ok(Exit::Signal(name))) => (128 + signal_number(&name), Some(name), false),
                 Ok(Err(error)) => return Err(error),
-                Err(_) => (-1, true),
+                Err(_) => (-1, None, true),
             };
 
         let (output, output_omitted) = capture.lock().await.finish();
@@ -240,6 +246,7 @@ impl Runner {
             host: self.host.clone(),
             working_directory: human_dir,
             exit_code,
+            signal,
             output,
             output_omitted,
             timed_out,
@@ -249,9 +256,9 @@ impl Runner {
 
     /// Open a session channel, send the exec request, and drain the channel
     /// into the shared capture.
-    async fn exec(&self, script: String, capture: Arc<Mutex<OutputCapture>>) -> Result<u32> {
+    async fn exec(&self, script: String, capture: Arc<Mutex<OutputCapture>>) -> Result<Exit> {
         let (mut channel, _in_flight) = self.open_exec_channel(&script).await?;
-        let mut exit_status = None;
+        let mut exit = None;
         while let Some(msg) = channel.wait().await {
             match msg {
                 // stdout and stderr are merged into one stream.
@@ -259,12 +266,17 @@ impl Runner {
                     capture.lock().await.write(&data);
                 }
                 ChannelMsg::ExitStatus { exit_status: code } => {
-                    exit_status = Some(code);
+                    exit = Some(Exit::Status(code));
+                }
+                // Sent instead of an exit status when the remote process was
+                // killed by a signal (OOM killer, segfault, `kill -9`).
+                ChannelMsg::ExitSignal { signal_name, .. } => {
+                    exit = Some(Exit::Signal(signal_display_name(&signal_name)));
                 }
                 _ => {}
             }
         }
-        exit_status.context("remote command did not report an exit status")
+        exit.context("remote command did not report an exit status")
     }
 
     /// Open a channel and send the exec request, reconnecting once when the
@@ -315,6 +327,61 @@ impl Runner {
 
 fn line_count(lines: Option<i64>) -> usize {
     lines.unwrap_or(0).max(0) as usize
+}
+
+/// How a remote command ended.
+enum Exit {
+    Status(u32),
+    /// Signal name without the `SIG` prefix, as SSH transmits it.
+    Signal(String),
+}
+
+/// The SSH wire name of a signal (RFC 4254 §6.10), e.g. `KILL`.
+fn signal_display_name(signal: &russh::Sig) -> String {
+    use russh::Sig;
+    match signal {
+        Sig::ABRT => "ABRT",
+        Sig::ALRM => "ALRM",
+        Sig::FPE => "FPE",
+        Sig::HUP => "HUP",
+        Sig::ILL => "ILL",
+        Sig::INT => "INT",
+        Sig::KILL => "KILL",
+        Sig::PIPE => "PIPE",
+        Sig::QUIT => "QUIT",
+        Sig::SEGV => "SEGV",
+        Sig::TERM => "TERM",
+        Sig::USR1 => "USR1",
+        Sig::Custom(name) => name.as_str(),
+    }
+    .to_string()
+}
+
+/// The Linux number of a signal named as on the SSH wire, so the reported
+/// exit code matches the remote shell's `128 + n`. Unknown names map to 0,
+/// which yields exit code 128.
+fn signal_number(name: &str) -> i32 {
+    match name {
+        "HUP" => 1,
+        "INT" => 2,
+        "QUIT" => 3,
+        "ILL" => 4,
+        "TRAP" => 5,
+        "ABRT" => 6,
+        "BUS" => 7,
+        "FPE" => 8,
+        "KILL" => 9,
+        "USR1" => 10,
+        "SEGV" => 11,
+        "USR2" => 12,
+        "PIPE" => 13,
+        "ALRM" => 14,
+        "TERM" => 15,
+        "XCPU" => 24,
+        "XFSZ" => 25,
+        "SYS" => 31,
+        _ => 0,
+    }
 }
 
 /// Assemble the single command string handed to the remote login shell by
@@ -454,7 +521,7 @@ async fn establish_stream(host_spec: &str) -> Result<(Stream, Vec<client::Handle
     let config = parse_config(host)?;
     let mut jumps: Vec<client::Handle<ClientHandler>> = Vec::new();
 
-    let stream = match config.host_config.proxy_jump.as_deref() {
+    let stream = match configured(config.host_config.proxy_jump.as_deref()) {
         Some(chain) => {
             tracing::debug!("using ProxyJump chain {chain:?} for {host_spec:?}");
             let hops: Vec<String> = chain
@@ -536,11 +603,20 @@ fn parse_config(host: &str) -> Result<russh_config::Config> {
     sshconfig::resolve(host)
 }
 
+/// A `ProxyCommand`/`ProxyJump` value, or `None` when unset or `none`.
+///
+/// OpenSSH uses `none` to switch a proxy off for specific hosts. It is kept
+/// as a value during resolution, so that (first value wins) it still
+/// overrides a proxy from a later, more general block.
+fn configured(value: Option<&str>) -> Option<&str> {
+    value.filter(|value| !value.eq_ignore_ascii_case("none"))
+}
+
 /// Establish the transport stream to `config`'s target: through its
 /// `ProxyCommand` (with OpenSSH-compatible token expansion and shell-aware
 /// quoting) or via a direct TCP connection.
 async fn connect_stream(config: &russh_config::Config) -> Result<russh_config::Stream> {
-    if let Some(proxy_command) = config.host_config.proxy_command.as_deref() {
+    if let Some(proxy_command) = configured(config.host_config.proxy_command.as_deref()) {
         let argv = expand_proxy_command(proxy_command, config)?;
         let (program, args) = argv
             .split_first()

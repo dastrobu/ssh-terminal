@@ -38,6 +38,9 @@ const GOOD_HOST: &str = "testhost";
 const WRONG_KEY_HOST: &str = "badkey";
 /// Host alias whose known_hosts file has no entry at all.
 const NO_KEY_HOST: &str = "nokey";
+/// Host alias that opts out (`ProxyCommand none`) of a broken proxy that a
+/// later wildcard block configures.
+const NO_PROXY_HOST: &str = "noproxy";
 /// Host alias reached through a `ProxyCommand` (socat) that keeps running
 /// after its stdin closes and records its PID in `proxy.pid`.
 const PROXY_HOST: &str = "viaproxy";
@@ -174,12 +177,15 @@ async fn build_env(label: &str) -> TestEnv {
     std::fs::write(
         home.join(".ssh").join("config"),
         format!(
-            "{}{}{}{}\n    ProxyCommand sh -c 'echo $$ > {}; socat - TCP:127.0.0.1:%p; sleep 30'\n",
+            "{}{}{}{}\n    ProxyCommand sh -c 'echo $$ > {}; socat - TCP:127.0.0.1:%p; sleep 30'\n\n\
+             {}    ProxyCommand none\n    ProxyJump none\n\n\
+             Host noprox*\n    ProxyCommand /nonexistent/proxy %h\n    ProxyJump nonexistent-jump\n",
             host_block(GOOD_HOST, "~/.ssh/known_hosts"),
             host_block(WRONG_KEY_HOST, "~/.ssh/bad_known_hosts"),
             host_block(NO_KEY_HOST, "~/.ssh/empty_known_hosts"),
             host_block(PROXY_HOST, "~/.ssh/known_hosts").trim_end(),
             home.join("proxy.pid").to_string_lossy(),
+            host_block(NO_PROXY_HOST, "~/.ssh/known_hosts").trim_end_matches('\n').to_string() + "\n",
         ),
     )
     .expect("write ssh config");
@@ -296,6 +302,30 @@ impl server::Handler for TestClient {
                     let mut combined = output.stdout;
                     combined.extend_from_slice(&output.stderr);
                     let _ = handle.data(channel, combined).await;
+                    // Like sshd: a process killed by a signal reports
+                    // exit-signal instead of exit-status.
+                    #[cfg(unix)]
+                    if let Some(signo) =
+                        std::os::unix::process::ExitStatusExt::signal(&output.status)
+                    {
+                        let signal = match signo {
+                            9 => russh::Sig::KILL,
+                            15 => russh::Sig::TERM,
+                            11 => russh::Sig::SEGV,
+                            other => russh::Sig::Custom(other.to_string()),
+                        };
+                        let _ = handle
+                            .exit_signal_request(
+                                channel,
+                                signal,
+                                false,
+                                String::new(),
+                                String::new(),
+                            )
+                            .await;
+                        let _ = handle.close(channel).await;
+                        return;
+                    }
                     let code = u32::try_from(output.status.code().unwrap_or(0)).unwrap_or(0);
                     let _ = handle.exit_status_request(channel, code).await;
                 }
@@ -347,7 +377,30 @@ fn nonzero_exit_is_a_normal_result() {
         let runner = env.runner(GOOD_HOST, &[], &env.home_str());
         let outcome = runner.run(input("exit 3")).await.expect("run");
         assert_eq!(outcome.exit_code, 3);
+        assert_eq!(outcome.signal, None);
         assert!(!outcome.timed_out);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn signal_is_a_normal_result_and_keeps_output() {
+    let (_guard, env) = setup("signal");
+    runtime().block_on(async {
+        let runner = env.runner(GOOD_HOST, &[], &env.home_str());
+        // The remote shell kills itself; the server reports exit-signal.
+        let outcome = runner
+            .run(input("echo before-kill; kill -9 $$"))
+            .await
+            .expect("a signal is a command result, not an SSH failure");
+        assert_eq!(outcome.signal.as_deref(), Some("KILL"), "{outcome:#?}");
+        assert_eq!(outcome.exit_code, 128 + 9);
+        assert!(outcome.output.contains("before-kill"), "{outcome:#?}");
+        let rendered = render::render_result(&outcome);
+        assert!(
+            rendered.contains("terminated by signal SIGKILL"),
+            "{rendered}"
+        );
     });
 }
 
@@ -439,6 +492,22 @@ fn reuses_one_connection_across_commands() {
             1,
             "three commands must share a single SSH connection"
         );
+    });
+}
+
+#[test]
+fn proxy_none_overrides_a_later_wildcard_proxy() {
+    let (_guard, env) = setup("proxynone");
+    runtime().block_on(async {
+        // The wildcard block after the host's own block configures a broken
+        // ProxyCommand and ProxyJump; `none` in the host block must win and
+        // connect directly.
+        let runner = env.runner(NO_PROXY_HOST, &[], &env.home_str());
+        let outcome = runner
+            .run(input("echo direct"))
+            .await
+            .expect("`none` disables the proxy");
+        assert!(outcome.output.contains("direct"), "{outcome:#?}");
     });
 }
 
