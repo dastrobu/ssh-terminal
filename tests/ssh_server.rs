@@ -38,6 +38,9 @@ const GOOD_HOST: &str = "testhost";
 const WRONG_KEY_HOST: &str = "badkey";
 /// Host alias whose known_hosts file has no entry at all.
 const NO_KEY_HOST: &str = "nokey";
+/// Host alias reached through a `ProxyCommand` (socat) that keeps running
+/// after its stdin closes and records its PID in `proxy.pid`.
+const PROXY_HOST: &str = "viaproxy";
 
 /// One isolated test environment: a temporary `$HOME` and a server bound to
 /// its own port.
@@ -171,10 +174,12 @@ async fn build_env(label: &str) -> TestEnv {
     std::fs::write(
         home.join(".ssh").join("config"),
         format!(
-            "{}{}{}",
+            "{}{}{}{}\n    ProxyCommand sh -c 'echo $$ > {}; socat - TCP:127.0.0.1:%p; sleep 30'\n",
             host_block(GOOD_HOST, "~/.ssh/known_hosts"),
             host_block(WRONG_KEY_HOST, "~/.ssh/bad_known_hosts"),
             host_block(NO_KEY_HOST, "~/.ssh/empty_known_hosts"),
+            host_block(PROXY_HOST, "~/.ssh/known_hosts").trim_end(),
+            home.join("proxy.pid").to_string_lossy(),
         ),
     )
     .expect("write ssh config");
@@ -492,6 +497,54 @@ fn busy_connection_is_not_replaced() {
             1,
             "a busy or just-used connection must not be replaced"
         );
+    });
+}
+
+/// True when `pid` has exited (gone or a zombie awaiting reaping).
+fn process_exited(pid: &str) -> bool {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .expect("run ps");
+    let stat = String::from_utf8_lossy(&output.stdout);
+    stat.trim().is_empty() || stat.trim_start().starts_with('Z')
+}
+
+#[test]
+fn proxy_command_is_killed_when_connection_is_dropped() {
+    if std::process::Command::new("socat")
+        .arg("-V")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipping: socat is not installed");
+        return;
+    }
+    let (_guard, env) = setup("proxykill");
+    runtime().block_on(async {
+        let limit = Duration::from_millis(200);
+        let runner = env.runner_with_idle(PROXY_HOST, &[], &env.home_str(), Some(limit));
+
+        let outcome = runner.run(input("echo via-proxy")).await.expect("run");
+        assert!(outcome.output.contains("via-proxy"), "{outcome:#?}");
+        let pid = std::fs::read_to_string(env.home.join("proxy.pid")).expect("proxy pid");
+        let pid = pid.trim().to_string();
+        assert!(!process_exited(&pid), "proxy {pid} runs while connected");
+
+        // The idle reconnect drops the first connection; its proxy ignores
+        // the closed stdin (it sleeps), so only kill-on-drop ends it.
+        tokio::time::sleep(limit * 2).await;
+        runner.run(input("true")).await.expect("run");
+        assert_eq!(env.accepted.load(Ordering::SeqCst), 2);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !process_exited(&pid) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "ProxyCommand {pid} still runs after its connection was dropped"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     });
 }
 

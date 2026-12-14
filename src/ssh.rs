@@ -553,6 +553,9 @@ async fn connect_stream(config: &russh_config::Config) -> Result<russh_config::S
             .args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
+            // Dropping the connection (e.g. an idle reconnect) must not
+            // leave the proxy running if it ignores the closed stdin.
+            .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("failed to spawn ProxyCommand {program:?}"))?;
         Ok(russh_config::Stream::Child(child))
