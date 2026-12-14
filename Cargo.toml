@@ -4,6 +4,13 @@ version = "0.1.0"
 edition = "2024"
 description = "MCP server that runs shell commands on a remote host over SSH"
 license = "MIT"
+repository = "https://github.com/dastrobu/ssh-terminal"
+homepage = "https://github.com/dastrobu/ssh-terminal"
+
+[lints.cargo]
+# `homepage` is required by cargo-dist for the Homebrew formula, even though
+# cargo considers it redundant with `repository`.
+redundant_homepage = "allow"
 
 [dependencies]
 anyhow = "1"
@@ -38,3 +45,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Used by the integration tests to generate ephemeral SSH keys for the
 # in-process test server and client identities.
 rand = { version = "0.10", features = ["thread_rng"] }
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
