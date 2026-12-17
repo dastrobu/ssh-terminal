@@ -197,6 +197,11 @@ settings:
 }
 ```
 
+Note that Zed's `terminal_output_limit` setting only applies to the built-in
+`terminal` tool. It has no effect on this server, whose output limit is
+configured with the `--output-limit` flag instead (16 KB by default, matching
+Zed's default; the configured value is reported in the tool description).
+
 Select **VM Sandboxed** in the Agent Panel (or configure it via
 **agent: Manage Profiles**). In Zed Agent threads using this profile, calls to
 the SSH MCP `terminal` run in the VM instead of the built-in terminal on the
