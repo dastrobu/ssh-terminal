@@ -300,7 +300,17 @@ impl Runner {
                 .as_ref()
                 .is_none_or(|session| session.target.is_closed())
             {
-                *session = Some(connect_target(&self.host).await?);
+                // Establishing the session failed before the command could
+                // start, so reconnecting and retrying is safe — the same
+                // reasoning as the channel failures below.
+                match connect_target(&self.host).await {
+                    Ok(established) => *session = Some(established),
+                    Err(error) => {
+                        last_error = Some(error);
+                        *session = None;
+                        continue;
+                    }
+                }
             }
             let established = session.as_ref().expect("session was just established");
             match established.target.channel_open_session().await {

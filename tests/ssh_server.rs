@@ -51,6 +51,8 @@ struct TestEnv {
     home: PathBuf,
     /// Number of client connections accepted by this environment's server.
     accepted: Arc<AtomicUsize>,
+    /// Connections to refuse before authenticating; set before running.
+    refuse_first: Arc<AtomicUsize>,
     /// Kept so the running server is not confused by a dropped handle; the
     /// server task itself runs until the process exits.
     _server: server::RunningServerHandle,
@@ -191,8 +193,10 @@ async fn build_env(label: &str) -> TestEnv {
     .expect("write ssh config");
 
     let accepted = Arc::new(AtomicUsize::new(0));
+    let refuse_first = Arc::new(AtomicUsize::new(0));
     let server = TestServer {
         accepted: Arc::clone(&accepted),
+        refuse_first: Arc::clone(&refuse_first),
         // The client authenticates with the client key; the server only
         // accepts that one.
         expected_key: client_key.public_key().public_key_bytes(),
@@ -215,6 +219,7 @@ async fn build_env(label: &str) -> TestEnv {
     TestEnv {
         home,
         accepted,
+        refuse_first,
         _server: handle,
     }
 }
@@ -225,6 +230,10 @@ async fn build_env(label: &str) -> TestEnv {
 struct TestServer {
     accepted: Arc<AtomicUsize>,
     expected_key: Vec<u8>,
+    /// When positive, the next this many connections fail their handshake
+    /// instead of authenticating, simulating an endpoint that is briefly
+    /// unavailable.
+    refuse_first: Arc<AtomicUsize>,
 }
 
 impl server::Server for TestServer {
@@ -232,8 +241,24 @@ impl server::Server for TestServer {
 
     fn new_client(&mut self, _peer_addr: Option<SocketAddr>) -> TestClient {
         self.accepted.fetch_add(1, Ordering::SeqCst);
+        // Consume one queued refusal, if any, for this connection. A CAS
+        // loop keeps this correct on every supported Rust version.
+        let refuse = loop {
+            let left = self.refuse_first.load(Ordering::SeqCst);
+            if left == 0 {
+                break false;
+            }
+            if self
+                .refuse_first
+                .compare_exchange(left, left - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                break true;
+            }
+        };
         TestClient {
             expected_key: self.expected_key.clone(),
+            refuse,
         }
     }
 }
@@ -241,6 +266,9 @@ impl server::Server for TestServer {
 #[derive(Clone)]
 struct TestClient {
     expected_key: Vec<u8>,
+    /// Fail the handshake for this connection like an endpoint that is not
+    /// up yet.
+    refuse: bool,
 }
 
 impl server::Handler for TestClient {
@@ -251,6 +279,11 @@ impl server::Handler for TestClient {
         _user: &str,
         offer: PublicKeyOffer<'_>,
     ) -> Result<Auth, Self::Error> {
+        if self.refuse {
+            // Abort the handshake at the transport level, like a server
+            // that is briefly unavailable.
+            return Err(russh::Error::Kex);
+        }
         // Mirror OpenSSH: only proceed to signature verification for the
         // key we actually authorized.
         if offer.public_key.public_key_bytes() == self.expected_key {
@@ -491,6 +524,27 @@ fn reuses_one_connection_across_commands() {
             env.accepted.load(Ordering::SeqCst),
             1,
             "three commands must share a single SSH connection"
+        );
+    });
+}
+
+#[test]
+fn connection_failure_is_retried() {
+    let (_guard, env) = setup("retry");
+    runtime().block_on(async {
+        // The first connection fails its handshake; the retry must use a
+        // second connection instead of surfacing the error.
+        env.refuse_first.store(1, Ordering::SeqCst);
+        let runner = env.runner(GOOD_HOST, &[], &env.home_str());
+        let outcome = runner
+            .run(input("echo after-retry"))
+            .await
+            .expect("the retried connection runs the command");
+        assert!(outcome.output.contains("after-retry"), "{outcome:#?}");
+        assert_eq!(
+            env.accepted.load(Ordering::SeqCst),
+            2,
+            "the failed handshake and the successful retry each connect"
         );
     });
 }
