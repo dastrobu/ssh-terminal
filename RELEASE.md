@@ -38,8 +38,20 @@ https://github.com/dastrobu/ssh-terminal/actions
 ### 2. Bump the Version
 
 cargo-dist derives the release version from `Cargo.toml`, and the pushed tag
-must match it. Bump `version` in `Cargo.toml` (e.g. to `0.1.0`), commit, and
-push to `main`.
+must match it. Bump `version` in `Cargo.toml` (e.g. to `0.1.0`).
+
+`main` is a protected branch (pull requests, required status checks, and
+verified commit signatures), so the version bump must land via a PR:
+
+```bash
+git checkout -b chore/release-v0.1.0
+# ...bump version in Cargo.toml...
+git commit -am "Release v0.1.0"
+git push -u origin chore/release-v0.1.0
+gh pr create --fill
+# after CI passes:
+gh pr merge --merge
+```
 
 ### 3. Test the Release Plan Locally (Optional Dry-Run)
 
@@ -88,6 +100,29 @@ Pushing the tag triggers `.github/workflows/release.yml`:
 
 Pull requests also run the workflow's `plan` step to catch configuration
 errors early.
+
+### Notes on the Release Configuration
+
+- `.github/workflows/release.yml` is **generated** by cargo-dist. After
+  changing `dist-workspace.toml`, regenerate it with:
+
+  ```bash
+  dist generate --mode ci
+  dist generate --mode ci --check   # verify it matches
+  ```
+
+  Never edit `release.yml` by hand; customizations belong in
+  `dist-workspace.toml` (or `.github/build-setup.yml`, see below).
+
+- The Windows x64 build needs **NASM** (required by `aws-lc-sys`, russh's
+  crypto backend), which the GitHub runner image no longer ships. This is
+  handled entirely in config:
+  - `[dist.dependencies.chocolatey] nasm = "*"` installs NASM via Chocolatey.
+  - `github-build-setup = "../build-setup.yml"` injects the steps from
+    `.github/build-setup.yml` into the build jobs; the path is relative to
+    `.github/workflows/`. The step appends `C:\Program Files\NASM` to the
+    job's `GITHUB_PATH`, because Chocolatey only updates the machine PATH,
+    which already-running job steps don't see.
 
 ### 6. Verify the Release
 
