@@ -24,3 +24,7 @@ tap = "dastrobu/homebrew-tap"
 publish-jobs = ["homebrew"]
 # Whether to install an updater program
 install-updater = false
+
+# aws-lc-sys (russh's crypto backend) needs NASM to build on Windows x64.
+[dist.dependencies.chocolatey]
+nasm = "*"
