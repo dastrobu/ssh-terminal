@@ -3,9 +3,6 @@ members = ["cargo:."]
 
 # Config for 'dist'
 [dist]
-# Keep the generated workflow's secret name aligned with our other repos
-# (pdf-blick uses HOMEBREW_TAP_GITHUB_TOKEN); dist would otherwise reset it.
-allow-dirty = ["ci"]
 # The preferred dist version to use in CI (Cargo.toml SemVer syntax)
 cargo-dist-version = "0.34.0"
 # CI backends to support
@@ -24,12 +21,12 @@ tap = "dastrobu/homebrew-tap"
 publish-jobs = ["homebrew"]
 # Whether to install an updater program
 install-updater = false
+# Injects the NASM PATH step from .github/build-setup.yml into build jobs
+# (path is relative to .github/workflows/).
+github-build-setup = "../build-setup.yml"
 
 # aws-lc-sys (russh's crypto backend) needs NASM to build on Windows x64.
 # The choco package installs to C:\Program Files\NASM and only updates the
-# machine PATH, so build-setup.yml adds it to the job PATH explicitly.
+# machine PATH, so .github/build-setup.yml adds it to the job PATH.
 [dist.dependencies.chocolatey]
 nasm = "*"
-
-# Injects the NASM PATH step from .github/build-setup.yml into build jobs.
-github-build-setup = ".github/build-setup.yml"
