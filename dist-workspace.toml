@@ -26,5 +26,10 @@ publish-jobs = ["homebrew"]
 install-updater = false
 
 # aws-lc-sys (russh's crypto backend) needs NASM to build on Windows x64.
+# The choco package installs to C:\Program Files\NASM and only updates the
+# machine PATH, so build-setup.yml adds it to the job PATH explicitly.
 [dist.dependencies.chocolatey]
 nasm = "*"
+
+# Injects the NASM PATH step from .github/build-setup.yml into build jobs.
+github-build-setup = ".github/build-setup.yml"

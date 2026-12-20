@@ -1,0 +1,7 @@
+# Steps injected by cargo-dist into every build-local-artifacts job before
+# `dist build` (referenced by `github-build-setup` in dist-workspace.toml).
+- name: Add NASM to PATH
+  if: runner.os == 'Windows'
+  shell: pwsh
+  run: |
+    "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8
