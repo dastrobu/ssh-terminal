@@ -13,7 +13,7 @@ Releases are built with [cargo-dist](https://github.com/axodotdev/cargo-dist).
 
 2. **GitHub Personal Access Token for Homebrew**:
    - A GitHub Personal Access Token (classic) with `repo` scope.
-   - Stored as a secret named `HOMEBREW_TAP_GITHUB_TOKEN` in the repository settings:
+   - Stored as a secret named `HOMEBREW_TAP_TOKEN` in the repository settings:
      `https://github.com/dastrobu/ssh-terminal/settings/secrets/actions`
 
 ---
