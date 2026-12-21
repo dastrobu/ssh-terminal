@@ -53,6 +53,13 @@ pub struct RunnerConfig {
     /// alive. Guards against endpoints that silently swap the host behind an
     /// open connection (recreated sandbox or VM, load-balancer failover).
     pub idle_reconnect: Option<Duration>,
+    /// Retry attempts after the first when a command could not be delivered
+    /// over SSH (0 disables retrying). Rides out endpoints that are briefly
+    /// unavailable, e.g. a VM that is still starting.
+    pub connect_retries: usize,
+    /// Base wait between retry attempts; the wait doubles after each
+    /// failure. Retries share the command timeout.
+    pub connect_retry_wait: Duration,
 }
 
 /// Describes a single command invocation.
@@ -97,6 +104,8 @@ pub struct Runner {
     default_timeout: Duration,
     output_limit: usize,
     idle_reconnect: Option<Duration>,
+    connect_retries: usize,
+    connect_retry_wait: Duration,
     session: Mutex<Option<Session>>,
 }
 
@@ -184,6 +193,8 @@ impl Runner {
             default_timeout: config.default_timeout,
             output_limit: config.output_limit,
             idle_reconnect: config.idle_reconnect,
+            connect_retries: config.connect_retries,
+            connect_retry_wait: config.connect_retry_wait,
             session: Mutex::new(None),
         })
     }
@@ -279,12 +290,16 @@ impl Runner {
         exit.context("remote command did not report an exit status")
     }
 
-    /// Open a channel and send the exec request, reconnecting once when the
-    /// failure happens before the command could have started. The returned
-    /// guard marks the session busy until the command finishes.
+    /// Open a channel and send the exec request, retrying with backoff when
+    /// the failure happens before the command could have started. The
+    /// returned guard marks the session busy until the command finishes.
     async fn open_exec_channel(&self, script: &str) -> Result<(Channel<client::Msg>, InFlight)> {
-        let mut last_error = None;
-        for _ in 0..2 {
+        // Fast path: try the cached session if it is still alive and within
+        // the idle limit. A failure here means the reused connection went
+        // stale rather than the host being down, so drop it and fall through
+        // to a fresh connection immediately without backing off or consuming
+        // a connect retry.
+        {
             let mut session = self.session.lock().await;
             if let (Some(existing), Some(limit)) = (session.as_ref(), self.idle_reconnect)
                 && existing.activity.idle_longer_than(limit)
@@ -298,7 +313,42 @@ impl Runner {
             }
             if session
                 .as_ref()
-                .is_none_or(|session| session.target.is_closed())
+                .is_some_and(|existing| !existing.target.is_closed())
+            {
+                let established = session.as_ref().expect("checked is_some_and above");
+                match open_and_exec(&established.target, script).await {
+                    Ok(channel) => return Ok((channel, established.activity.begin())),
+                    Err(error) => {
+                        tracing::debug!(
+                            host = %self.host,
+                            error = %error,
+                            "reconnecting: cached SSH session failed before command could start"
+                        );
+                        *session = None;
+                    }
+                }
+            }
+        }
+
+        let mut last_error = None;
+        for attempt in 0..=self.connect_retries {
+            if attempt > 0 {
+                // The wait doubles after each failure: base, 2*base, 4*base…
+                let wait = backoff_wait(self.connect_retry_wait, attempt);
+                tracing::debug!(
+                    host = %self.host,
+                    attempt,
+                    wait = ?wait,
+                    "retrying: a previous attempt failed before the command could start"
+                );
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+            }
+            let mut session = self.session.lock().await;
+            if session
+                .as_ref()
+                .is_none_or(|existing| existing.target.is_closed())
             {
                 // Establishing the session failed before the command could
                 // start, so reconnecting and retrying is safe — the same
@@ -313,18 +363,10 @@ impl Runner {
                 }
             }
             let established = session.as_ref().expect("session was just established");
-            match established.target.channel_open_session().await {
-                Ok(channel) => match channel.exec(true, script.to_string()).await {
-                    Ok(()) => return Ok((channel, established.activity.begin())),
-                    // The exec request never reached the server: the command
-                    // did not run, so reconnecting and retrying is safe.
-                    Err(error) => {
-                        last_error = Some(anyhow::Error::new(error));
-                        *session = None;
-                    }
-                },
+            match open_and_exec(&established.target, script).await {
+                Ok(channel) => return Ok((channel, established.activity.begin())),
                 Err(error) => {
-                    last_error = Some(anyhow::Error::new(error));
+                    last_error = Some(error);
                     *session = None;
                 }
             }
@@ -333,6 +375,24 @@ impl Runner {
             .expect("loop ran at least once")
             .context("failed to run remote command"))
     }
+}
+
+/// Open a session channel and send the exec request. Any error returned here
+/// happened before the command could have started on the remote host.
+async fn open_and_exec(
+    target: &client::Handle<ClientHandler>,
+    script: &str,
+) -> Result<Channel<client::Msg>> {
+    let channel = target.channel_open_session().await?;
+    channel.exec(true, script.to_string()).await?;
+    Ok(channel)
+}
+
+/// Compute the exponential backoff delay for retry `attempt` (1-based):
+/// `base * 2^(attempt - 1)`, saturating instead of overflowing.
+fn backoff_wait(base: Duration, attempt: usize) -> Duration {
+    let exponent = u32::try_from(attempt.saturating_sub(1)).unwrap_or(u32::MAX);
+    base.saturating_mul(2u32.saturating_pow(exponent))
 }
 
 fn line_count(lines: Option<i64>) -> usize {
@@ -1107,5 +1167,24 @@ mod tests {
         assert!(!is_safe_token_value("has space"));
         assert!(!is_safe_token_value("has;semicolon"));
         assert!(!is_safe_token_value("has'quote"));
+    }
+
+    #[test]
+    fn backoff_wait_doubles_and_saturates_without_overflow() {
+        let base = Duration::from_secs(1);
+        assert_eq!(backoff_wait(base, 1), Duration::from_secs(1));
+        assert_eq!(backoff_wait(base, 2), Duration::from_secs(2));
+        assert_eq!(backoff_wait(base, 3), Duration::from_secs(4));
+        assert_eq!(backoff_wait(Duration::ZERO, 10), Duration::ZERO);
+        // Large waits and attempt counts saturate instead of panicking.
+        assert_eq!(backoff_wait(Duration::MAX, 2), Duration::MAX);
+        assert_eq!(
+            backoff_wait(Duration::from_secs(u64::MAX), 2),
+            Duration::MAX
+        );
+        assert_eq!(
+            backoff_wait(Duration::from_secs(1), usize::MAX),
+            Duration::from_secs(u64::from(u32::MAX))
+        );
     }
 }

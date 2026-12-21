@@ -82,6 +82,10 @@ impl TestEnv {
             // covered by a dedicated test that disables this.
             allow_unmapped_cwd: true,
             idle_reconnect,
+            // One retry with no backoff: the behavior these tests were
+            // written against; the backoff test configures its own runner.
+            connect_retries: 1,
+            connect_retry_wait: Duration::ZERO,
         })
         .expect("runner config is valid")
     }
@@ -499,6 +503,8 @@ fn unmapped_cwd_is_an_error() {
             output_limit: 16384,
             allow_unmapped_cwd: false,
             idle_reconnect: None,
+            connect_retries: 1,
+            connect_retry_wait: Duration::ZERO,
         })
         .expect("runner config is valid");
         let mut call = input("pwd");
@@ -545,6 +551,114 @@ fn connection_failure_is_retried() {
             env.accepted.load(Ordering::SeqCst),
             2,
             "the failed handshake and the successful retry each connect"
+        );
+    });
+}
+
+#[test]
+fn retries_back_off_between_attempts() {
+    let (_guard, env) = setup("backoff");
+    runtime().block_on(async {
+        // Refuse the first two handshakes; the third attempt must succeed.
+        env.refuse_first.store(2, Ordering::SeqCst);
+        let wait = Duration::from_millis(100);
+        let runner = Runner::new(RunnerConfig {
+            ssh_host: GOOD_HOST.to_string(),
+            remote_shell: "sh".to_string(),
+            path_mappings: vec![],
+            default_cwd: env.home_str(),
+            default_timeout: Duration::from_secs(30),
+            output_limit: 16384,
+            allow_unmapped_cwd: true,
+            idle_reconnect: None,
+            connect_retries: 2,
+            connect_retry_wait: wait,
+        })
+        .expect("runner config is valid");
+        let started = std::time::Instant::now();
+        let outcome = runner
+            .run(input("echo after-backoff"))
+            .await
+            .expect("the last attempt runs the command");
+        assert!(outcome.output.contains("after-backoff"), "{outcome:#?}");
+        assert_eq!(
+            env.accepted.load(Ordering::SeqCst),
+            3,
+            "each attempt must open its own connection"
+        );
+        // The waits doubled: 100 ms + 200 ms at minimum.
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(280),
+            "backoff waits were skipped: {elapsed:?}"
+        );
+    });
+}
+
+#[test]
+fn connect_retries_zero_disables_retrying() {
+    let (_guard, env) = setup("no-retries");
+    runtime().block_on(async {
+        env.refuse_first.store(1, Ordering::SeqCst);
+        let runner = Runner::new(RunnerConfig {
+            ssh_host: GOOD_HOST.to_string(),
+            remote_shell: "sh".to_string(),
+            path_mappings: vec![],
+            default_cwd: env.home_str(),
+            default_timeout: Duration::from_secs(30),
+            output_limit: 16384,
+            allow_unmapped_cwd: true,
+            idle_reconnect: None,
+            connect_retries: 0,
+            connect_retry_wait: Duration::ZERO,
+        })
+        .expect("runner config is valid");
+        let err = runner
+            .run(input("echo never"))
+            .await
+            .expect_err("connect_retries=0 must not retry a failed connection");
+        assert!(
+            format!("{err:#}").contains("failed to run remote command"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            env.accepted.load(Ordering::SeqCst),
+            1,
+            "only the initial connection attempt should be made"
+        );
+    });
+}
+
+#[test]
+fn retries_exhausted_returns_error() {
+    let (_guard, env) = setup("retries-exhausted");
+    runtime().block_on(async {
+        env.refuse_first.store(3, Ordering::SeqCst);
+        let runner = Runner::new(RunnerConfig {
+            ssh_host: GOOD_HOST.to_string(),
+            remote_shell: "sh".to_string(),
+            path_mappings: vec![],
+            default_cwd: env.home_str(),
+            default_timeout: Duration::from_secs(30),
+            output_limit: 16384,
+            allow_unmapped_cwd: true,
+            idle_reconnect: None,
+            connect_retries: 2,
+            connect_retry_wait: Duration::ZERO,
+        })
+        .expect("runner config is valid");
+        let err = runner
+            .run(input("echo never"))
+            .await
+            .expect_err("exhausting all retries must surface the error");
+        assert!(
+            format!("{err:#}").contains("failed to run remote command"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            env.accepted.load(Ordering::SeqCst),
+            3,
+            "initial attempt plus two retries"
         );
     });
 }

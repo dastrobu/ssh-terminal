@@ -78,6 +78,18 @@ pub struct Cli {
     #[arg(long, value_name = "SECONDS", default_value_t = 60)]
     pub idle_reconnect: u64,
 
+    /// Retry attempts after the first when a command could not be delivered
+    /// over SSH (0 disables retrying). Rides out endpoints that are briefly
+    /// unavailable, e.g. a VM that is still starting.
+    #[arg(long, value_name = "N", default_value_t = 2)]
+    pub connect_retries: usize,
+
+    /// Base wait between retry attempts in seconds; the wait doubles after
+    /// each failure (0 retries immediately). Retries share the command
+    /// timeout.
+    #[arg(long, value_name = "SECONDS", default_value_t = 1)]
+    pub connect_retry_wait: u64,
+
     /// Maximum bytes of combined output retained for any call
     /// (hard cap 1 MiB)
     #[arg(long, default_value_t = 16384)]
@@ -130,6 +142,10 @@ pub struct Settings {
     pub allow_unmapped_cwd: bool,
     /// `None` reuses the connection for as long as it is alive.
     pub idle_reconnect: Option<Duration>,
+    /// Retry attempts after the first when a command could not be delivered.
+    pub connect_retries: usize,
+    /// Base wait between retry attempts; doubles after each failure.
+    pub connect_retry_wait: Duration,
 }
 
 const DEFAULT_TIMEOUT_SECONDS: u64 = 120;
@@ -180,6 +196,8 @@ impl Cli {
             allow_unmapped_cwd: self.allow_unmapped,
             idle_reconnect: (self.idle_reconnect > 0)
                 .then(|| Duration::from_secs(self.idle_reconnect)),
+            connect_retries: self.connect_retries,
+            connect_retry_wait: Duration::from_secs(self.connect_retry_wait),
         })
     }
 }
@@ -243,6 +261,8 @@ mod tests {
             output_limit: 0,
             allow_unmapped: false,
             idle_reconnect: 60,
+            connect_retries: 2,
+            connect_retry_wait: 1,
             command: None,
             cd: None,
             timeout_ms: None,
@@ -253,6 +273,8 @@ mod tests {
         assert_eq!(settings.default_timeout, Duration::from_secs(120));
         assert_eq!(settings.output_limit, 16 * 1024);
         assert_eq!(settings.idle_reconnect, Some(Duration::from_secs(60)));
+        assert_eq!(settings.connect_retries, 2);
+        assert_eq!(settings.connect_retry_wait, Duration::from_secs(1));
     }
 
     #[test]
@@ -271,6 +293,8 @@ mod tests {
             output_limit: 10 * 1024 * 1024,
             allow_unmapped: false,
             idle_reconnect: 0,
+            connect_retries: 0,
+            connect_retry_wait: 0,
             command: None,
             cd: None,
             timeout_ms: None,
@@ -281,5 +305,8 @@ mod tests {
         assert_eq!(settings.output_limit, 1024 * 1024);
         // 0 disables idle reconnects.
         assert_eq!(settings.idle_reconnect, None);
+        // 0 disables retrying and the wait.
+        assert_eq!(settings.connect_retries, 0);
+        assert_eq!(settings.connect_retry_wait, Duration::ZERO);
     }
 }

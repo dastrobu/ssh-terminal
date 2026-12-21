@@ -114,6 +114,8 @@ configuration.
 | `--default-cwd`    | process cwd  | Host directory used when a call omits `cd`.                                                              |
 | `--timeout`        | `120`        | Default command timeout in seconds.                                                                      |
 | `--idle-reconnect` | `60`         | Reconnect instead of reusing the SSH connection when no command ran for this many seconds (`0` disables). |
+| `--connect-retries` | `2`          | Retry attempts after the first when a command could not be delivered over SSH (`0` disables retrying). Rides out endpoints that are briefly unavailable, e.g. a VM that is still starting. |
+| `--connect-retry-wait` | `1`      | Base wait between retry attempts in seconds; the wait doubles after each failure (`0` retries immediately). Retries share the command timeout. |
 | `--output-limit`   | `16384`      | Maximum retained output bytes, including with `head_lines`/`tail_lines` (capped at 1 MiB).               |
 | `--allow-unmapped` | `false`      | Use the host path verbatim on the remote when no mapping matches (identity mapping) instead of erroring. |
 | `-v`, `--verbose`  | `info` logs  | Raise log verbosity on stderr: `-v` debug, `-vv` trace. `RUST_LOG` overrides. |
@@ -302,6 +304,11 @@ Not supported (differences from the OpenSSH client):
 - One SSH connection is reused across commands and reconnected lazily when it
   dies. Commands are never executed twice: a reconnect-and-retry only happens
   when the failure occurred before the exec request could have been delivered.
+  Connection failures are retried up to `--connect-retries` times with
+  `--connect-retry-wait` backoff, which rides out endpoints that are briefly
+  unavailable. An endpoint that reports its own unavailability as command
+  output over a healthy session is indistinguishable from a failing command
+  and is not retried.
 - Some endpoints replace the host behind a connection that stays open, e.g. a
   sandbox proxy after the sandbox was recreated, a restored VM, or a load
   balancer failing over; commands on the old connection then fail although it
