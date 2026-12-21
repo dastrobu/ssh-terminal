@@ -71,6 +71,8 @@ fn build_runner(settings: &Settings) -> Result<Arc<Runner>> {
         output_limit: settings.output_limit,
         allow_unmapped_cwd: settings.allow_unmapped_cwd,
         idle_reconnect: settings.idle_reconnect,
+        connect_retries: settings.connect_retries,
+        connect_retry_wait: settings.connect_retry_wait,
     })
     .context("failed to initialize SSH runner")?;
     Ok(Arc::new(runner))
