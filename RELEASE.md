@@ -50,41 +50,21 @@ git commit -am "Release v0.1.1"
 git push -u origin chore/release-v0.1.1
 gh pr create --fill
 # after CI passes:
-gh pr merge --merge
+gh pr merge --merge --auto
 ```
 
-### 3. Test the Release Plan Locally (Optional Dry-Run)
+### 3. Create and Push a Version Tag
 
 ```bash
-cargo dist plan
-```
-
-This validates the configuration and prints the artifacts that will be built:
-archives for macOS (`aarch64`/`x86_64-apple-darwin`), Linux
-(`aarch64`/`x86_64-unknown-linux-gnu`), and Windows
-(`aarch64`/`x86_64-pc-windows-msvc`), plus shell/PowerShell installers,
-checksums, and the Homebrew formula.
-
-To build the platform-independent artifacts locally:
-
-```bash
-cargo dist build --artifacts=global
-# outputs land in target/distrib/
-```
-
-### 4. Create and Push a Version Tag
-
-```bash
-# Create an annotated tag matching the Cargo.toml version
+git checkout main
+git pull origin main
 git tag -a v0.1.1 -m "Release v0.1.1"
-
-# Push the tag to GitHub
 git push origin v0.1.1
 ```
 
 > **Note:** Always use an annotated tag (`-a` flag) rather than a lightweight tag.
 
-### 5. GitHub Actions Automated Pipeline
+### 4. GitHub Actions Automated Pipeline
 
 Pushing the tag triggers `.github/workflows/release.yml`:
 
@@ -124,7 +104,7 @@ errors early.
     job's `GITHUB_PATH`, because Chocolatey only updates the machine PATH,
     which already-running job steps don't see.
 
-### 6. Verify the Release
+### 5. Verify the Release
 
 #### Check GitHub Release
 
