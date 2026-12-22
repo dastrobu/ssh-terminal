@@ -44,10 +44,10 @@ must match it. Bump `version` in `Cargo.toml` (e.g. to `0.1.0`).
 verified commit signatures), so the version bump must land via a PR:
 
 ```bash
-git checkout -b chore/release-v0.1.0
+git checkout -b chore/release-v0.1.1
 # ...bump version in Cargo.toml...
-git commit -am "Release v0.1.0"
-git push -u origin chore/release-v0.1.0
+git commit -am "Release v0.1.1"
+git push -u origin chore/release-v0.1.1
 gh pr create --fill
 # after CI passes:
 gh pr merge --merge
@@ -76,10 +76,10 @@ cargo dist build --artifacts=global
 
 ```bash
 # Create an annotated tag matching the Cargo.toml version
-git tag -a v0.1.0 -m "Release v0.1.0"
+git tag -a v0.1.1 -m "Release v0.1.1"
 
 # Push the tag to GitHub
-git push origin v0.1.0
+git push origin v0.1.1
 ```
 
 > **Note:** Always use an annotated tag (`-a` flag) rather than a lightweight tag.
@@ -154,14 +154,14 @@ If a release needs to be recreated:
 
 ```bash
 # Delete the local tag
-git tag -d v0.1.0
+git tag -d v0.1.1
 
 # Delete the remote tag
-git push origin :refs/tags/v0.1.0
+git push origin :refs/tags/v0.1.1
 
 # Delete the GitHub Release from the web interface
 
 # Recreate and push tag
-git tag -a v0.1.0 -m "Release v0.1.0"
-git push origin v0.1.0
+git tag -a v0.1.1 -m "Release v0.1.1"
+git push origin v0.1.1
 ```
