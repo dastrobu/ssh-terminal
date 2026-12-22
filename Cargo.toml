@@ -1,6 +1,6 @@
 [package]
 name = "ssh-terminal"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "MCP server that runs shell commands on a remote host over SSH"
 license = "MIT"
